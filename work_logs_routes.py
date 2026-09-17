@@ -343,11 +343,48 @@ def _fetch_report_totals(tenant_id: int, date_from: date, date_to: date, project
     return row or {}
 
 
+def _sum_deductible_expenses(
+    tenant_id: int, date_from: date, date_to: date, project_filter: str
+) -> Decimal:
+    """Sum expense lines flagged deductible for sessions in the date range."""
+    pf = (project_filter or "").strip()
+    if pf:
+        row = execute_query(
+            """
+            SELECT COALESCE(SUM(e.amount), 0) AS s
+            FROM work_expense_items e
+            INNER JOIN work_sessions s
+              ON s.id = e.session_id AND s.tenant_id = e.tenant_id
+            WHERE e.tenant_id = %s
+              AND COALESCE(e.is_deductible, TRUE) IS TRUE
+              AND s.work_date >= %s AND s.work_date <= %s
+              AND s.project ILIKE %s
+            """,
+            (tenant_id, date_from, date_to, f"%{pf}%"),
+            fetch_one=True,
+        )
+    else:
+        row = execute_query(
+            """
+            SELECT COALESCE(SUM(e.amount), 0) AS s
+            FROM work_expense_items e
+            INNER JOIN work_sessions s
+              ON s.id = e.session_id AND s.tenant_id = e.tenant_id
+            WHERE e.tenant_id = %s
+              AND COALESCE(e.is_deductible, TRUE) IS TRUE
+              AND s.work_date >= %s AND s.work_date <= %s
+            """,
+            (tenant_id, date_from, date_to),
+            fetch_one=True,
+        )
+    return (row or {}).get("s") or Decimal("0")
+
+
 def _ei_weekly_summary(tenant_id: int, date_from: date, date_to: date, project_filter: str) -> list:
     """
     Four Sunday-based weeks (Sun–Sat) ending at the week that contains date_to.
-    Each row sums hours and income for sessions in that week intersected with [date_from, date_to].
-    Rows are ordered oldest week first.
+    Each row sums hours, gross income, and deductible expenses for sessions in that
+    week intersected with [date_from, date_to]. Rows are ordered oldest week first.
     """
     pf = (project_filter or "").strip()
     anchor_sunday = date_to - timedelta((date_to.weekday() + 1) % 7)
@@ -360,6 +397,7 @@ def _ei_weekly_summary(tenant_id: int, date_from: date, date_to: date, project_f
         if eff_from > eff_to:
             h = Decimal("0")
             inc = Decimal("0")
+            ded = Decimal("0")
         elif pf:
             row = execute_query(
                 """
@@ -375,6 +413,7 @@ def _ei_weekly_summary(tenant_id: int, date_from: date, date_to: date, project_f
             )
             h = (row or {}).get("h") or Decimal("0")
             inc = (row or {}).get("inc") or Decimal("0")
+            ded = _sum_deductible_expenses(tenant_id, eff_from, eff_to, pf)
         else:
             row = execute_query(
                 """
@@ -389,7 +428,16 @@ def _ei_weekly_summary(tenant_id: int, date_from: date, date_to: date, project_f
             )
             h = (row or {}).get("h") or Decimal("0")
             inc = (row or {}).get("inc") or Decimal("0")
-        out.append({"week_sunday": ws, "hours": h, "gross_income": inc})
+            ded = _sum_deductible_expenses(tenant_id, eff_from, eff_to, "")
+        out.append(
+            {
+                "week_sunday": ws,
+                "hours": h,
+                "gross_income": inc,
+                "deductible_expenses": ded,
+                "net_after_deductions": inc - ded,
+            }
+        )
     return out
 
 
@@ -493,7 +541,8 @@ def session_detail(session_id: int):
     )
     expense_items = execute_query(
         """
-        SELECT id, amount, description, stripe_charge_id, source, created_at
+        SELECT id, amount, description, stripe_charge_id, source,
+               COALESCE(is_deductible, TRUE) AS is_deductible, created_at
         FROM work_expense_items
         WHERE tenant_id = %s AND session_id = %s
         ORDER BY id ASC
@@ -721,16 +770,20 @@ def session_add_expense(session_id: int):
         flash("Enter a valid expense amount greater than zero.", "error")
         return redirect(url_for("work.session_detail", session_id=session_id))
     desc = sanitize_input(request.form.get("description", "").strip(), max_length=500)
+    is_deductible = request.form.get("is_deductible") == "1"
     execute_query(
         """
-        INSERT INTO work_expense_items (tenant_id, session_id, amount, description, created_at, updated_at)
-        VALUES (%s, %s, %s, %s, %s, %s)
+        INSERT INTO work_expense_items (
+            tenant_id, session_id, amount, description, is_deductible, created_at, updated_at
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
         """,
         (
             current_user.tenant_id,
             session_id,
             amount,
             desc,
+            is_deductible,
             datetime.utcnow(),
             datetime.utcnow(),
         ),
@@ -738,6 +791,49 @@ def session_add_expense(session_id: int):
     )
     _recompute_session_expenses_from_lines(current_user.tenant_id, session_id)
     flash("Expense line added. Session expense total was updated to match line items.", "success")
+    return redirect(url_for("work.session_detail", session_id=session_id))
+
+
+@work_bp.route(
+    "/sessions/<int:session_id>/expenses/<int:expense_id>/deductible",
+    methods=["POST"],
+)
+@login_required
+@rate_limit("60 per minute")
+def session_toggle_expense_deductible(session_id: int, expense_id: int):
+    sess = _get_session(current_user.tenant_id, session_id)
+    if not sess:
+        flash("Session not found.", "error")
+        return redirect(url_for("work.sessions_list"))
+    if not _can_edit_session(sess):
+        flash("You cannot edit expenses on this session.", "error")
+        return redirect(url_for("work.session_detail", session_id=session_id))
+    row = execute_query(
+        """
+        SELECT id FROM work_expense_items
+        WHERE id = %s AND tenant_id = %s AND session_id = %s
+        LIMIT 1
+        """,
+        (expense_id, current_user.tenant_id, session_id),
+        fetch_one=True,
+    )
+    if not row:
+        flash("Expense line not found.", "error")
+        return redirect(url_for("work.session_detail", session_id=session_id))
+    is_deductible = request.form.get("is_deductible") == "1"
+    execute_query(
+        """
+        UPDATE work_expense_items
+        SET is_deductible = %s, updated_at = %s
+        WHERE id = %s AND tenant_id = %s AND session_id = %s
+        """,
+        (is_deductible, datetime.utcnow(), expense_id, current_user.tenant_id, session_id),
+        fetch_all=False,
+    )
+    flash(
+        "Marked as deductible for EI." if is_deductible else "Marked as not deductible for EI.",
+        "success",
+    )
     return redirect(url_for("work.session_detail", session_id=session_id))
 
 
@@ -970,6 +1066,10 @@ def reports():
     income_sum = totals.get("income_sum") or Decimal("0")
     expenses_sum = totals.get("expenses_sum") or Decimal("0")
     net = income_sum - expenses_sum
+    deductible_expenses_sum = _sum_deductible_expenses(
+        tid, date_from, date_to, project_filter
+    )
+    ei_net = income_sum - deductible_expenses_sum
     ei_weekly = (
         _ei_weekly_summary(tid, date_from, date_to, project_filter)
         if mode == "ei"
@@ -986,6 +1086,8 @@ def reports():
         income_sum=income_sum,
         expenses_sum=expenses_sum,
         net=net,
+        deductible_expenses_sum=deductible_expenses_sum,
+        ei_net=ei_net,
         ei_weekly=ei_weekly,
     )
 
@@ -1043,6 +1145,10 @@ def _reports_pdf_build_story(
     income_sum = totals.get("income_sum") or Decimal("0")
     expenses_sum = totals.get("expenses_sum") or Decimal("0")
     net = (totals.get("income_sum") or Decimal("0")) - (totals.get("expenses_sum") or Decimal("0"))
+    deductible_sum = totals.get("deductible_expenses_sum")
+    if deductible_sum is None:
+        deductible_sum = Decimal("0")
+    ei_net = income_sum - deductible_sum
 
     if report_kind == "ei" and ei_weekly:
         story.append(
@@ -1055,8 +1161,10 @@ def _reports_pdf_build_story(
         wdata = [
             [
                 "Week (Sunday)",
-                "Hours worked",
-                "Gross self-employment revenue",
+                "Hours",
+                "Gross revenue",
+                "Deductible expenses",
+                "Net after deductions",
             ]
         ]
         for wk in ei_weekly:
@@ -1065,15 +1173,17 @@ def _reports_pdf_build_story(
                     str(wk["week_sunday"]),
                     str(wk["hours"]),
                     str(wk["gross_income"]),
+                    str(wk.get("deductible_expenses") or 0),
+                    str(wk.get("net_after_deductions") or (wk["gross_income"] - Decimal("0"))),
                 ]
             )
-        wtbl = Table(wdata, repeatRows=1, colWidths=[120, 120, 240])
+        wtbl = Table(wdata, repeatRows=1, colWidths=[85, 55, 95, 100, 105])
         wtbl.setStyle(
             TableStyle(
                 [
                     ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
                     ("FONTNAME", (0, 1), (-1, -1), "Helvetica"),
-                    ("FONTSIZE", (0, 0), (-1, -1), 9),
+                    ("FONTSIZE", (0, 0), (-1, -1), 8),
                     ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e8e8e8")),
                     ("GRID", (0, 0), (-1, -1), 0.25, colors.grey),
                     ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
@@ -1084,8 +1194,18 @@ def _reports_pdf_build_story(
         story.append(Spacer(1, 20))
 
     if report_kind == "ei":
-        summary_labels = ["Hours worked (range)", "Gross self-employment revenue (range)"]
-        summary_vals = [str(hours_sum), str(income_sum)]
+        summary_labels = [
+            "Hours worked (range)",
+            "Gross self-employment revenue (range)",
+            "Deductible expenses (range)",
+            "Net after deductible expenses",
+        ]
+        summary_vals = [
+            str(hours_sum),
+            str(income_sum),
+            str(deductible_sum),
+            str(ei_net),
+        ]
     else:
         summary_labels = [
             "Total hours",
@@ -1225,12 +1345,18 @@ def reports_export_csv():
         w.writerow(["project_filter", project_filter])
     w.writerow([])
     if report_kind == "ei":
+        ded = _sum_deductible_expenses(tid, date_from, date_to, project_filter)
+        income_sum = totals.get("income_sum") or Decimal("0")
         w.writerow(
             [
                 "total_hours",
                 str(totals.get("hours_sum") or 0),
                 "total_gross_self_employment_income",
-                str(totals.get("income_sum") or 0),
+                str(income_sum),
+                "total_deductible_expenses",
+                str(ded),
+                "net_after_deductible_expenses",
+                str(income_sum - ded),
             ]
         )
     else:
@@ -1258,10 +1384,22 @@ def reports_export_csv():
                 "week_sunday",
                 "hours_worked",
                 "gross_self_employment_income",
+                "deductible_expenses",
+                "net_after_deductions",
             ]
         )
         for wk in ei_weekly_csv:
-            w.writerow([wk["week_sunday"], wk["hours"], wk["gross_income"]])
+            w.writerow(
+                [
+                    wk["week_sunday"],
+                    wk["hours"],
+                    wk["gross_income"],
+                    wk.get("deductible_expenses") or 0,
+                    wk.get("net_after_deductions")
+                    if wk.get("net_after_deductions") is not None
+                    else (wk["gross_income"] - Decimal("0")),
+                ]
+            )
         w.writerow([])
         detail_header = [
             "id",
@@ -1351,6 +1489,11 @@ def reports_export_pdf():
     tid = current_user.tenant_id
     rows = _fetch_report_rows(tid, date_from, date_to, project_filter)
     totals = _fetch_report_totals(tid, date_from, date_to, project_filter)
+    if report_kind == "ei":
+        totals = dict(totals)
+        totals["deductible_expenses_sum"] = _sum_deductible_expenses(
+            tid, date_from, date_to, project_filter
+        )
     ei_weekly_pdf = (
         _ei_weekly_summary(tid, date_from, date_to, project_filter)
         if report_kind == "ei"
@@ -1592,8 +1735,8 @@ def _apply_stripe_balance_fee_row(
         """
         INSERT INTO work_expense_items (
             tenant_id, session_id, amount, description,
-            stripe_charge_id, source, created_at, updated_at
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            stripe_charge_id, source, is_deductible, created_at, updated_at
+        ) VALUES (%s, %s, %s, %s, %s, %s, TRUE, %s, %s)
         """,
         (
             tenant_id,
@@ -1807,8 +1950,8 @@ def _apply_stripe_payment_row(
                     """
                     INSERT INTO work_expense_items (
                         tenant_id, session_id, amount, description,
-                        stripe_charge_id, source, created_at, updated_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        stripe_charge_id, source, is_deductible, created_at, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, TRUE, %s, %s)
                     """,
                     (
                         tenant_id,
@@ -1871,8 +2014,8 @@ def _apply_stripe_payment_row(
             """
             INSERT INTO work_expense_items (
                 tenant_id, session_id, amount, description,
-                stripe_charge_id, source, created_at, updated_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                stripe_charge_id, source, is_deductible, created_at, updated_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, TRUE, %s, %s)
             """,
             (
                 tenant_id,

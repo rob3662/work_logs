@@ -7,7 +7,7 @@ Unauthorized use, modification, or distribution is strictly prohibited.
 {% block title %}Reports — {{ app_name }}{% endblock %}
 {% block content %}
 <h1 class="mb-2">{% if mode == 'ei' %}Self-employment / EI summary{% else %}Work report{% endif %}</h1>
-<p class="text-muted mb-4">{% if mode == 'ei' %}Hours and gross self-employment revenue for <strong>this workspace only</strong>. Weeks run Sunday-Saturday; the weekly table lists four weeks ending with the week of your <strong>To</strong> date (clipped to your range and project filter). Use the filters below, then <strong>Apply</strong>, to change what you see.{% else %}All figures are for <strong>this tenant only</strong> (same data; EI view uses documentation-oriented labels).{% endif %}</p>
+<p class="text-muted mb-4">{% if mode == 'ei' %}Hours, gross self-employment revenue, and <strong>deductible</strong> expenses for <strong>this workspace only</strong>. Weeks run Sunday–Saturday; the weekly table lists four weeks ending with the week of your <strong>To</strong> date (clipped to your range and project filter). Flag deductible lines on each session’s expense list. Use the filters below, then <strong>Apply</strong>, to change what you see.{% else %}All figures are for <strong>this tenant only</strong> (same data; EI view uses documentation-oriented labels and deductible expenses).{% endif %}</p>
 
 <ul class="nav nav-tabs mb-3">
   <li class="nav-item">
@@ -20,22 +20,26 @@ Unauthorized use, modification, or distribution is strictly prohibited.
 
 {% if mode == 'ei' and ei_weekly %}
 <h2 class="h5 mb-2">Weekly summary</h2>
-<p class="text-muted small mb-3">Each row is a Sunday-Saturday week. Amounts only count sessions whose work date falls in that week and in your From-To range (and project filter, if any). Change the range in the form below, then Apply.</p>
-<div class="table-responsive col-lg-8 mb-4">
+<p class="text-muted small mb-3">Each row is a Sunday–Saturday week. Deductible expenses are expense lines marked deductible on sessions in that week (and in your From–To range / project filter).</p>
+<div class="table-responsive mb-4">
   <table class="table table-sm table-striped">
     <thead>
       <tr>
         <th>Week (Sunday)</th>
         <th>Hours worked</th>
-        <th>Gross self-employment revenue</th>
+        <th>Gross revenue</th>
+        <th>Deductible expenses</th>
+        <th>Net after deductions</th>
       </tr>
     </thead>
     <tbody>
       {% for w in ei_weekly %}
       <tr>
         <td>{{ w.week_sunday }}</td>
-        <td>{{ w.hours }}</td>
-        <td>{{ w.gross_income }}</td>
+        <td class="numeric">{{ w.hours }}</td>
+        <td class="numeric">{{ w.gross_income }}</td>
+        <td class="numeric">{{ w.deductible_expenses }}</td>
+        <td class="numeric">{{ w.net_after_deductions }}</td>
       </tr>
       {% endfor %}
     </tbody>
@@ -68,16 +72,28 @@ Unauthorized use, modification, or distribution is strictly prohibited.
 
 <div class="row mb-4">
   {% if mode == 'ei' %}
-  <div class="col-md-6">
+  <div class="col-md-3">
     <div class="card"><div class="card-body">
       <div class="text-muted small">Hours worked (selected range)</div>
       <div class="fs-4 stat-value">{{ hours_sum }}</div>
     </div></div>
   </div>
-  <div class="col-md-6">
+  <div class="col-md-3">
     <div class="card"><div class="card-body">
-      <div class="text-muted small">Gross self-employment revenue (selected range)</div>
+      <div class="text-muted small">Gross self-employment revenue</div>
       <div class="fs-4 stat-value">{{ income_sum }}</div>
+    </div></div>
+  </div>
+  <div class="col-md-3">
+    <div class="card"><div class="card-body">
+      <div class="text-muted small">Deductible expenses</div>
+      <div class="fs-4 stat-value">{{ deductible_expenses_sum }}</div>
+    </div></div>
+  </div>
+  <div class="col-md-3">
+    <div class="card"><div class="card-body">
+      <div class="text-muted small">Net after deductible expenses</div>
+      <div class="fs-4 stat-value">{{ ei_net }}</div>
     </div></div>
   </div>
   {% else %}

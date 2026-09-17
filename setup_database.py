@@ -288,6 +288,7 @@ def init_db() -> None:
                 session_id INTEGER NOT NULL REFERENCES work_sessions(id) ON DELETE CASCADE,
                 amount NUMERIC(12,2) NOT NULL,
                 description TEXT NOT NULL DEFAULT '',
+                is_deductible BOOLEAN NOT NULL DEFAULT TRUE,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
@@ -310,6 +311,11 @@ def init_db() -> None:
             "work_expense_items",
             "source",
             "ALTER TABLE work_expense_items ADD COLUMN source TEXT;",
+        )
+        _ensure_column(
+            "work_expense_items",
+            "is_deductible",
+            "ALTER TABLE work_expense_items ADD COLUMN is_deductible BOOLEAN NOT NULL DEFAULT TRUE;",
         )
         execute_query(
             """
