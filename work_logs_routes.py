@@ -1619,7 +1619,8 @@ def _tenant_sessions_for_import(tenant_id: int) -> list:
 def _tenant_stripe_income_rows(tenant_id: int) -> list:
     rows = execute_query(
         """
-        SELECT id, session_id, amount, fee_amount, stripe_charge_id, statement_descriptor
+        SELECT id, session_id, amount, fee_amount, stripe_charge_id,
+               statement_descriptor, customer_email
         FROM work_income_items
         WHERE tenant_id = %s
           AND (stripe_charge_id IS NOT NULL OR statement_descriptor IS NOT NULL)

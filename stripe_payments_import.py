@@ -252,14 +252,23 @@ def reconcile_payment(
     existing = income_by_charge.get(payment.stripe_charge_id)
 
     if not existing:
-        # Fallback: date + gross + fee + normalized descriptor
+        # Fallback only for legacy income rows that never stored a Stripe charge id.
+        # Recurring same-amount charges share descriptor + gross + fee, so matching
+        # those fields against rows that already have a different charge id is wrong.
         norm = normalize_descriptor(payment.statement_descriptor)
+        pay_email = (payment.customer_email or "").strip().casefold()
         for inc in income_fallback:
+            stored_id = (inc.get("stripe_charge_id") or "").strip()
+            if stored_id:
+                continue
             if normalize_descriptor(inc.get("statement_descriptor") or "") != norm:
                 continue
             if not _money_eq(_money(inc.get("amount")), payment.gross_decimal):
                 continue
             if not _money_eq(_money(inc.get("fee_amount")) or Decimal("0.00"), payment.fee_decimal):
+                continue
+            stored_email = (inc.get("customer_email") or "").strip().casefold()
+            if pay_email and stored_email and pay_email != stored_email:
                 continue
             existing = inc
             break
